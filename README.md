@@ -207,7 +207,15 @@ typeshift convert openapi.json --to zod -o src/validators.zod.ts
 
 # JSON Schema -> OpenAPI 3.1
 typeshift convert schema.json --to openapi -o spec.openapi.json
+
+# Convert now and again on each save
+typeshift convert schema.ts --to zod -o schema.zod.ts --watch
 ```
+
+Watch mode (`-w`) requires an input file and a separate output file. It groups rapid
+edits, retries brief file locks and writes timestamped diagnostics to stderr. A
+parse error or a conversion rejected by `--loss-policy error` leaves the previous
+output intact and waits for the next edit. Press **Ctrl+C** to stop.
 
 ### 2. Format Aliases & Auto-Detection
 

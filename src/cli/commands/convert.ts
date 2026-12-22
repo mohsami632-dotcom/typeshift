@@ -13,11 +13,13 @@ import { getDefaultRegistry } from '../../index';
 import { convert } from '../../core/converter';
 import { formatDiagnostics, colors, symbols } from '../utils/output';
 import { handleCliError } from '../utils/errors';
+import { watchInput, watchLog } from '../utils/watch';
 
 export interface ConvertCommandOptions {
   from?: string;
   to?: string;
   output?: string;
+  watch?: boolean;
   lossPolicy?: 'ignore' | 'warn' | 'error';
   header?: boolean;
 }
@@ -48,15 +50,27 @@ export function registerConvertCommand(program: Command): void {
     .option('-f, --from <format>', 'Source schema format (e.g. typescript, json-schema, zod)')
     .option('-t, --to <format>', 'Target schema format (e.g. typescript, json-schema, zod)')
     .option('-o, --output <path>', 'Output file path (defaults to stdout)')
+    .option('-w, --watch', 'Reconvert the input file on save (requires --output)')
     .option('--loss-policy <policy>', 'Action on information loss: ignore, warn, error', 'warn')
     .option('--header', 'Include generated timestamp/banner comment in output', true)
     .option('--no-header', 'Do not include generated banner comment in output')
     .action(async (inputPath: string | undefined, options: ConvertCommandOptions) => {
+      const registry = getDefaultRegistry();
+      const log = options.watch ? watchLog : console.error;
       try {
-        const registry = getDefaultRegistry();
-        let inputText = '';
-        let resolvedFrom = options.from;
-        let resolvedTo = options.to;
+        if (options.watch) {
+          if (!inputPath || inputPath === '-' || !options.output) {
+            program.error('--watch requires an input file and --output <path>.');
+          }
+          if (!path.relative(inputPath, options.output)) {
+            program.error('--watch requires different input and output files.');
+          }
+          // Invalid flags are fatal; only errors in individual edits are recoverable.
+          if (options.from) registry.get(options.from);
+          if (options.to) registry.get(options.to);
+          watchInput(inputPath, options.output, convertInput);
+          return;
+        }
 
         // 1. Read input
         if (!inputPath || inputPath === '-') {
@@ -69,7 +83,7 @@ export function registerConvertCommand(program: Command): void {
             console.error(`       cat schema.ts | typeshift convert --from ts --to jsonschema`);
             process.exit(1);
           }
-          inputText = await readStdin();
+          convertInput(await readStdin());
         } else {
           // Read from file
           const resolvedFilePath = path.resolve(process.cwd(), inputPath);
@@ -77,21 +91,33 @@ export function registerConvertCommand(program: Command): void {
             console.error(`${symbols.error} ${colors.red(`Input file not found: ${inputPath}`)}`);
             process.exit(1);
           }
-          inputText = fs.readFileSync(resolvedFilePath, 'utf8');
+          convertInput(fs.readFileSync(resolvedFilePath, 'utf8'));
+        }
+      } catch (err) {
+        handleCliError(err, program.opts().debug);
+      }
 
+      function convertInput(inputText: string): void {
+        let resolvedFrom = options.from;
+        let resolvedTo = options.to;
+
+        if (inputPath && inputPath !== '-') {
           // Auto-detect source format if not specified
           if (!resolvedFrom) {
-            const adapter = registry.getByExtension(resolvedFilePath);
+            const adapter = registry.getByExtension(path.resolve(inputPath));
             if (adapter) {
               resolvedFrom = adapter.id;
             }
           }
 
           // If detected as json-schema (or generic json), check if it's an OpenAPI 3 document
-          if ((!resolvedFrom || resolvedFrom === 'json-schema') && inputText.includes('"openapi"')) {
+          if (
+            (!resolvedFrom || resolvedFrom === 'json-schema') &&
+            inputText.includes('"openapi"')
+          ) {
             try {
               const parsed = JSON.parse(inputText) as Record<string, unknown>;
-              if (typeof parsed?.openapi === 'string' && (parsed.openapi.startsWith('3.') || parsed.openapi.startsWith('3.1'))) {
+              if (typeof parsed?.openapi === 'string' && parsed.openapi.startsWith('3.')) {
                 resolvedFrom = 'openapi';
               }
             } catch {
@@ -162,13 +188,16 @@ export function registerConvertCommand(program: Command): void {
         const hasWarnings = result.diagnostics.some((d) => d.severity === 'warning');
 
         if (lossPolicy !== 'ignore' && hasLoss) {
-          process.stderr.write(formatDiagnostics(result.diagnostics));
+          const diagnostics = formatDiagnostics(result.diagnostics);
+          if (options.watch) watchLog(diagnostics.trim());
+          else process.stderr.write(diagnostics);
         }
 
         if (lossPolicy === 'error' && (hasErrors || hasWarnings)) {
-          console.error(
+          log(
             `${symbols.error} ${colors.red('Aborting due to --loss-policy error.')} Information loss was detected during conversion.`,
           );
+          if (options.watch) return;
           process.exit(2);
         }
 
@@ -181,7 +210,7 @@ export function registerConvertCommand(program: Command): void {
           }
           fs.writeFileSync(outPath, result.output, 'utf8');
           if (lossPolicy !== 'ignore') {
-            console.error(
+            log(
               `${symbols.success} ${colors.green(`Successfully converted ${resolvedFrom} → ${resolvedTo} (${options.output})`)}`,
             );
           }
@@ -192,8 +221,6 @@ export function registerConvertCommand(program: Command): void {
             process.stdout.write('\n');
           }
         }
-      } catch (err) {
-        handleCliError(err, program.opts().debug);
       }
     });
 }
